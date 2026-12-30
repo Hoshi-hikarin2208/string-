@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Air strings</title>
+<style>
+html,body{margin:0;height:100%;background:#0e0e11;display:flex;align-items:center;justify-content:center}
+canvas{max-width:100%;max-height:100%;touch-action:none}
+button{position:fixed;font:600 18px system-ui;padding:14px 28px;border:0;border-radius:10px;background:#fff;color:#000;cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720"></canvas>
+<button id="go">Start camera</button>
+<video id="v" playsinline muted hidden></video>
+<script type="module">
+import {HandLandmarker, FaceLandmarker, FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const W=1280, H=720, cv=document.getElementById('c'), g=cv.getContext('2d'),
+      v=document.getElementById('v'), go=document.getElementById('go');
+const BONES=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[0,17],[17,18],[18,19],[19,20]];
+const TIPS=[4,8,12,16,20], NAMES=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const GLOW=['#ffffff','#ffe27a','#ff9ee5','#c9a8ff','#9ee8ff'];
+let landmarker, audio, hands=[], strings=[], sparks=[], logs=[], draft=null, armed=true, made=0, last=0, fps=30, ms=0, lastTipLog=0;
+
+let faceModel, face=null, mouthOpen=false;
+const DRUMS=[{name:'KICK',x:170,y:590,r:100,color:'#ff6b6b',hit:0},
+             {name:'SNARE',x:420,y:620,r:85,color:'#6bd5ff',hit:0},
+             {name:'HI-HAT',x:640,y:640,r:70,color:'#ffd93d',hit:0},
+             {name:'TOM',x:170,y:130,r:75,color:'#8dff9a',hit:0},
+             {name:'CRASH',x:1110,y:130,r:75,color:'#c9a8ff',hit:0}];
+
+function drum(d,why){
+  const t=audio.currentTime, gain=audio.createGain(); gain.connect(master);
+  const len={'HI-HAT':.08,SNARE:.2,CRASH:1.2}[d.name]||.35;
+  gain.gain.setValueAtTime(d.name==='HI-HAT'?.3:.8,t); gain.gain.exponentialRampToValueAtTime(.001,t+len);
+  if(d.name==='KICK'||d.name==='TOM'){
+    const o=audio.createOscillator(); const f0=d.name==='TOM'?240:150; o.frequency.setValueAtTime(f0,t); o.frequency.exponentialRampToValueAtTime(f0*.35,t+.2);
+    o.connect(gain); o.start(t); o.stop(t+len);
+  }else{
+    const b=audio.createBuffer(1,audio.sampleRate*len,audio.sampleRate), a=b.getChannelData(0);
+    for(let i=0;i<a.length;i++) a[i]=Math.random()*2-1;
+    const n=audio.createBufferSource(), f=audio.createBiquadFilter();
+    f.type='highpass'; f.frequency.value=d.name==='HI-HAT'?7000:d.name==='CRASH'?4000:1200;
+    n.buffer=b; n.connect(f).connect(gain); n.start(t);
+  }
+  d.hit=performance.now(); if(why) log(why,'hit '+d.name.toLowerCase());
+}
+
+// screen position of a normalised landmark (mirrored, cover-fitted)
+function toScreen(p){
+  const vw=v.videoWidth, vh=v.videoHeight, k=Math.max(W/vw,H/vh);
+  return {x:W-((p.x*vw-vw/2)*k+W/2), y:(p.y*vh-vh/2)*k+H/2};
+}
+
+function trackFace(res){
+  const had=!!face;
+  const raw=res.faceLandmarks[0]?.map(toScreen);
+  face=raw ? raw.map((p,i)=>face?{x:face[i].x+(p.x-face[i].x)*.6, y:face[i].y+(p.y-face[i].y)*.6}:p) : null;
+  if(face&&!had) log('face found, '+face.length+' points','follow it');
+  if(!face){mouthOpen=false; nod={base:null,t:0}; return;}
+  const m=res.facialTransformationMatrixes?.[0]?.data;
+  if(m) headGestures(m,performance.now());
+  const open=dist(face[13],face[14])/dist(face[10],face[152]);
+  if(!mouthOpen&&open>.08){mouthOpen=true; drum(DRUMS[0],'mouth open, '+open.toFixed(2));}
+  else if(open<.04) mouthOpen=false;
+}
+
+let master, recorder, chunks=[], beat=null, step=0, penta=false, soft=false, help=true, nodAction=0, nod={base:null,t:0}, turn={base:0,side:0,t:0,n:0};
+const ACTIONS=['backing beat','echo','soft tone','pentatonic notes'];
+let echoGain;
+function setup(){
+  master=audio.createGain(); master.connect(audio.destination);
+  const delay=audio.createDelay(); delay.delayTime.value=.28; echoGain=audio.createGain(); echoGain.gain.value=0;
+  const fb=audio.createGain(); fb.gain.value=.4;
+  master.connect(echoGain).connect(delay); delay.connect(fb).connect(delay); delay.connect(audio.destination);
+}
+function toggle(i,why){
+  let on;
+  if(i===0){
+    if(beat){clearInterval(beat); beat=null;}
+    else beat=setInterval(()=>{const k=step++%8; drum(DRUMS[2]); if(k===0||k===4) drum(DRUMS[0]); if(k===2||k===6) drum(DRUMS[1]);},300);
+    on=!!beat;
+  }
+  if(i===1){echoGain.gain.value=echoGain.gain.value?0:.6; on=echoGain.gain.value>0;}
+  if(i===2) on=soft=!soft;
+  if(i===3) on=penta=!penta;
+  log(why,ACTIONS[i]+(on?' on':' off'));
+}
+function record(){
+  if(recorder?.state==='recording'){recorder.stop(); return;}
+  const out=audio.createMediaStreamDestination(); master.connect(out); echoGain.connect(out);
+  const stream=cv.captureStream(30); stream.addTrack(out.stream.getAudioTracks()[0]);
+  recorder=new MediaRecorder(stream); chunks=[];
+  recorder.ondataavailable=e=>chunks.push(e.data);
+  recorder.onstop=()=>{const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob(chunks,{type:recorder.mimeType}));
+    a.download='air-strings.'+(recorder.mimeType.includes('mp4')?'mp4':'webm'); a.click(); log('recording stopped','saved');};
+  recorder.start(); log('pressed R','recording');
+}
+
+// nod = nose dips then returns; shake = three side swings
+function headGestures(m,now){
+  const pitch=Math.atan2(m[6],m[10]), yaw=Math.atan2(-m[2],Math.hypot(m[6],m[10]));
+  if(nod.base===null){nod.base=pitch; turn.base=yaw;}
+  const y=pitch-nod.base, x=yaw-turn.base;
+  if(!nod.t&&Math.abs(y)>.16&&Math.abs(x)<.15&&now>(nod.wait||0)) nod.t=now;
+  else if(nod.t&&Math.abs(y)<.07){ if(now-nod.t>80&&now-nod.t<700){toggle(nodAction,'head nod'); nod.wait=now+900;} nod.t=0; }
+  else if(nod.t&&now-nod.t>700){nod.t=0; nod.base=pitch;}
+  if(!nod.t) nod.base+=y*.04;
+  const side=x>.22?1:x<-.22?-1:0;
+  if(now-turn.t>700) turn.n=0;
+  if(side&&side!==turn.side){turn.side=side; turn.t=now; if(++turn.n===3){strings=[]; hands.forEach(h=>h.end=null); log('head shake','clear strings'); turn.n=0;}}
+  turn.base+=x*.01;
+}
+
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const log=(what,result)=>{logs.push([what,result]); if(logs.length>10) logs.shift();};
+
+// pitch: shorter string = higher note
+function note(len){
+  let midi=Math.max(40,Math.min(96,Math.round(69+12*Math.log2(33000/len/440))));
+  if(penta) while(![0,2,4,7,9].includes(midi%12)) midi--;
+  return {freq:440*2**((midi-69)/12), name:NAMES[midi%12]+(Math.floor(midi/12)-1)};
+}
+
+// Karplus-Strong plucked string
+function pluck(freq,vol){
+  const sr=audio.sampleRate, n=Math.round(sr/freq), buf=audio.createBuffer(1,sr*2,sr), d=buf.getChannelData(0);
+  for(let i=0;i<d.length;i++)
+    d[i]= i<n ? Math.random()*2-1 : .498*(d[i-n]+d[i-n+1 < i ? i-n+1 : i-n]);
+  const src=audio.createBufferSource(), gain=audio.createGain();
+  src.buffer=buf; gain.gain.value=vol;
+  const tone=audio.createBiquadFilter(); tone.type='lowpass'; tone.frequency.value=soft?900:18000;
+  src.connect(tone).connect(gain).connect(master); src.start();
+}
+
+// where segments pq and ab cross, or null
+function cross(p,q,a,b){
+  const rx=q.x-p.x, ry=q.y-p.y, sx=b.x-a.x, sy=b.y-a.y, den=rx*sy-ry*sx;
+  if(!den) return null;
+  const t=((a.x-p.x)*sy-(a.y-p.y)*sx)/den, u=((a.x-p.x)*ry-(a.y-p.y)*rx)/den;
+  return t>=0&&t<=1&&u>=0&&u<=1 ? {x:p.x+rx*t,y:p.y+ry*t} : null;
+}
+
+function track(result,now,dt){
+  const free=[...hands];
+  const next=result.landmarks.map(lm=>{
+    let pts=lm.map(toScreen), best=-1, bd=350;
+    free.forEach((h,i)=>{const d=dist(h.pts[0],pts[0]); if(d<bd){bd=d;best=i;}});
+    const old=best>=0 ? free.splice(best,1)[0] : null;
+    if(!old) log('new hand, 21 points','follow it');
+    // adaptive smoothing: steady when still, immediate when fast
+    else pts=pts.map((p,i)=>{const o=old.pts[i], a=Math.min(1,.35+dist(o,p)/45); return {x:o.x+(p.x-o.x)*a, y:o.y+(p.y-o.y)*a};});
+    const gap=dist(pts[4],pts[8])/(Math.max(dist(pts[0],pts[9]),dist(pts[5],pts[17])*1.3)||1);
+    const was=old?.pinch||false;
+    // a change must last two frames, so one bad frame cannot drop a string
+    const want=was ? gap<.45 : gap<.25;
+    const count=want!==was ? (old?.count||0)+1 : 0;
+    const pinch=count>=2 ? want : was;
+    const c={x:(pts[4].x+pts[8].x)/2, y:(pts[4].y+pts[8].y)/2};
+    let grab=pinch?old?.grab:null, end=pinch?old?.end:null;
+    if(pinch&&!was){
+      log('fingers touch, gap '+gap.toFixed(2),'pinch');
+      if(!draft){
+        for(const st of strings) for(const key of ['a','b'])
+          if(!end&&dist(c,st[key])<60) end={st,key};
+        if(end) log('pinch on string end','retune');
+        else grab=DRUMS.find(d=>dist(c,d)<d.r)||null;
+      }
+    }
+    if(grab){grab.x=c.x; grab.y=c.y;}
+    if(end){
+      end.st[end.key]=c;
+      const n=note(dist(end.st.a,end.st.b));
+      if(n.name!==end.st.name){Object.assign(end.st,n); end.st.shake=.6; end.st.hit=now; pluck(n.freq,.15);}
+    }else if(old?.end){
+      const st=old.end.st, len=dist(st.a,st.b);
+      if(len<50){strings=strings.filter(x=>x!==st); log('string squeezed shut','remove it');}
+      else{st.shake=1; st.hit=now; pluck(st.freq,.3); log('let go, '+Math.round(len)+' px','now '+st.name);}
+    }
+    const m=dist(pts[4],pts[12])/(dist(pts[0],pts[9])||1);
+    let loaded=old?.loaded||0;
+    if(m<.22&&!pinch) loaded=now;
+    else if(loaded&&m>.55){
+      if(now-loaded<250&&!pinch){
+        drum(DRUMS[2]); log('finger flick','spark shot');
+        const dx=pts[12].x-pts[9].x, dy=pts[12].y-pts[9].y;
+        for(let j=0;j<60;j++) sparks.push({x:pts[12].x,y:pts[12].y,vx:dx*(3+Math.random()*4),vy:dy*(3+Math.random()*4)+(Math.random()-.5)*200,life:1,color:GLOW[j%5]});
+      }
+      loaded=0;
+    }
+    return {pts, prev:old?.pts, pinch, count, gap, grab, end, loaded, seen:now};
+  });
+  // coast through short dropouts before letting a hand go
+  for(const h of free){
+    if(now-h.seen<180 && next.length<2) next.push({...h,prev:null});
+    else log('hand left the picture','let it go');
+  }
+  hands=next;
+
+  const mid=h=>({x:(h.pts[4].x+h.pts[8].x)/2, y:(h.pts[4].y+h.pts[8].y)/2});
+  const both=hands.length===2 && hands.every(h=>h.pinch&&!h.grab&&!h.end);
+  if(both){
+    if(!draft&&armed){log('both hands pinch','pull a string'); armed=false; draft={color:GLOW[made%GLOW.length]};}
+    if(draft){draft.a=mid(hands[0]); draft.b=mid(hands[1]);}
+  }else{
+    armed=true;
+    if(draft){
+      const len=dist(draft.a,draft.b);
+      if(len>80){
+        const n=note(len);
+        strings.push({...draft,...n,shake:1,hit:now});
+        if(strings.length>6) strings.shift();
+        log('let go, '+Math.round(len)+' px','string '+(++made)+' is '+n.name);
+        pluck(n.freq,.35);
+      }
+      draft=null;
+    }
+  }
+
+  if(!draft) for(const h of hands){
+    if(!h.prev||h.grab||h.end) continue;
+    for(const i of [8,12]){
+      const a=h.prev[i], b=h.pts[i];
+      if((b.y-a.y)/dt<350) continue;
+      for(const d of DRUMS)
+        if(dist(b,d)<d.r && dist(a,d)>=d.r && now-d.hit>150) drum(d,'strike '+Math.round((b.y-a.y)/dt)+' px/s');
+    }
+    for(const i of TIPS){
+      const speed=dist(h.pts[i],h.prev[i])/dt;
+      if(speed<220) continue;
+      for(const s of strings){
+        const at=cross(h.prev[i],h.pts[i],s.a,s.b);
+        if(!at||now-s.hit<220) continue;
+        s.hit=now; s.shake=1;
+        pluck(s.freq,Math.min(.6,.15+speed/5000));
+        log('flick '+Math.round(speed)+' px/s','play '+s.name);
+        for(let j=0;j<40;j++) sparks.push({x:at.x,y:at.y,vx:(Math.random()-.5)*400,vy:(Math.random()-.5)*400,life:1,color:s.color});
+      }
+    }
+  }
+  if(hands[0]&&now-lastTipLog>900){
+    lastTipLog=now; const p=hands[0].pts[8];
+    log('index tip '+(p.x/W).toFixed(3)+', '+(p.y/H).toFixed(3),'gap '+hands[0].gap.toFixed(2));
+  }
+}
+
+function line(a,b,color,width){
+  g.strokeStyle=color; g.lineWidth=width; g.beginPath(); g.moveTo(a.x,a.y); g.lineTo(b.x,b.y); g.stroke();
+}
+
+function drawString(st,now){
+  const len=dist(st.a,st.b)||1, ux=(st.b.x-st.a.x)/len, uy=(st.b.y-st.a.y)/len;
+  const e=st.shake||0;
+  const trace=(amp,phase)=>{
+    g.beginPath();
+    for(let i=0;i<=48;i++){
+      const t=i/48, w=amp*(Math.sin(Math.PI*t)*Math.cos(now/22+phase)+.45*Math.sin(3*Math.PI*t)*Math.cos(now/11+phase));
+      g.lineTo(st.a.x+ux*len*t-uy*w, st.a.y+uy*len*t+ux*w);
+    }
+    g.stroke();
+  };
+  g.save(); g.lineJoin='round'; g.strokeStyle=st.color; g.shadowColor=st.color;
+  if(e>.05){g.globalAlpha=.35*e; g.lineWidth=2; trace(22*e,1.6); trace(22*e,3.6);}
+  g.globalAlpha=.5; g.lineWidth=9; g.shadowBlur=26+e*22; trace(16*e,0);
+  g.globalAlpha=1; g.strokeStyle='#fff'; g.lineWidth=2.5; g.shadowBlur=10; trace(16*e,0);
+  for(const p of [st.a,st.b]){g.fillStyle='#fff'; g.beginPath(); g.arc(p.x,p.y,4,0,7); g.fill(); line({x:p.x+uy*9,y:p.y-ux*9},{x:p.x-uy*9,y:p.y+ux*9},'#fff',2);}
+  if(e>.4&&Math.random()<e){const t=Math.random(); sparks.push({x:st.a.x+ux*len*t,y:st.a.y+uy*len*t,vx:(Math.random()-.5)*80,vy:Math.random()*90-60,life:.7,color:st.color});}
+  g.fillStyle='#fff'; g.font='bold 20px monospace'; g.textAlign='center';
+  g.fillText(st.name||note(len).name,(st.a.x+st.b.x)/2,(st.a.y+st.b.y)/2-20);
+  g.restore();
+}
+
+function panel(){
+  const x=W-396, y=H-232;
+  g.save(); g.fillStyle='rgba(8,8,12,.88)'; g.fillRect(x,y,390,226);
+  g.strokeStyle='#555'; g.strokeRect(x,y,390,226);
+  g.font='13px monospace'; g.textAlign='left';
+  g.fillStyle='#fff'; g.fillText('live tracking',x+10,y+19);
+  g.textAlign='right'; g.fillText(Math.round(fps)+' fps  '+Math.round(ms)+' ms',x+380,y+19);
+  g.textAlign='left';
+  line({x,y:y+28},{x:x+390,y:y+28},'#444',1);
+  g.fillText(`hands ${hands.length}   points ${hands.length*21}   face ${face?face.length:'–'}   strings ${strings.length}`,x+10,y+46);
+  logs.forEach(([a,b],i)=>{
+    const yy=y+66+i*17;
+    g.fillStyle=a.startsWith('flick')?'#e58a9a':'#9a9aa6'; g.fillText('> '+a,x+10,yy);
+    g.fillStyle='#fff'; g.fillText('→ '+b,x+248,yy);
+  });
+  g.restore();
+}
+
+function frame(now){
+  const dt=Math.max(.001,(now-last)/1000); 
+  if(v.currentTime!==frame.t){
+    frame.t=v.currentTime; last=now; fps+=(1/dt-fps)*.1;
+    const t0=performance.now(), res=landmarker.detectForVideo(v,now);
+    const fr=faceModel.detectForVideo(v,now);
+    ms=performance.now()-t0; track(res,now,dt); trackFace(fr);
+  }
+  const k=Math.max(W/v.videoWidth,H/v.videoHeight), w=v.videoWidth*k, h=v.videoHeight*k;
+  g.save(); g.translate(W,0); g.scale(-1,1); g.drawImage(v,(W-w)/2,(H-h)/2,w,h); g.restore();
+  g.lineCap='round';
+  if(face){
+    for(const c of FaceLandmarker.FACE_LANDMARKS_CONTOURS) line(face[c.start],face[c.end],'rgba(80,230,255,.8)',1.5);
+    g.fillStyle='rgba(182,255,59,.6)';
+    for(const p of face) g.fillRect(p.x-1,p.y-1,2,2);
+  }
+  for(const d of DRUMS){
+    const f=Math.max(0,1-(now-d.hit)/200);
+    g.beginPath(); g.arc(d.x,d.y,d.r+f*10,0,7);
+    g.globalAlpha=.25+f*.5; g.fillStyle=d.color; g.fill(); g.globalAlpha=1;
+    g.strokeStyle=d.color; g.lineWidth=4; g.stroke();
+    g.fillStyle='#fff'; g.font='bold 22px monospace'; g.textAlign='center'; g.fillText(d.name,d.x,d.y+8);
+  }
+  for(const hd of hands){
+    for(const [a,b] of BONES) line(hd.pts[a],hd.pts[b],'#ff2b2b',3);
+    g.fillStyle='#b6ff3b';
+    for(const p of hd.pts){g.beginPath(); g.arc(p.x,p.y,6,0,7); g.fill();}
+  }
+  for(const s of strings){drawString(s,now); s.shake*=.95;}
+  if(draft) drawString(draft,now);
+  sparks=sparks.filter(p=>(p.life-=.025)>0);
+  for(const p of sparks){p.x+=p.vx/60; p.y+=p.vy/60; g.globalAlpha=p.life; g.fillStyle=p.color; g.fillRect(p.x,p.y,3,3);}
+  g.globalAlpha=1;
+  panel();
+  g.fillStyle='rgba(0,0,0,.6)'; g.fillRect(360,8,560,help?122:30);
+  g.fillStyle='#fff'; g.font='15px monospace'; g.textAlign='center';
+  g.fillText('nod = '+ACTIONS[nodAction]+'   (N changes it)   H = help',640,28);
+  if(help) ['both pinch: new string  pinch an end: retune','one hand pinch on a drum: move it','middle finger on thumb, snap out: flick','1 beat  2 echo  3 soft  4 pentatonic','R record   C or head shake: clear'].forEach((t,i)=>g.fillText(t,640,48+i*18));
+  requestAnimationFrame(frame);
+}
+
+go.onclick=async()=>{
+  go.disabled=true; go.textContent='Loading…';
+  try{
+    audio=new AudioContext(); setup();
+    const files=await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    landmarker=await HandLandmarker.createFromOptions(files,{
+      baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",delegate:"GPU"},
+      runningMode:"VIDEO", numHands:2, minHandDetectionConfidence:.6, minHandPresenceConfidence:.5, minTrackingConfidence:.5});
+    faceModel=await FaceLandmarker.createFromOptions(files,{
+      baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",delegate:"GPU"},
+      runningMode:"VIDEO", numFaces:1, outputFacialTransformationMatrixes:true});
+    v.srcObject=await navigator.mediaDevices.getUserMedia({video:{width:1280,height:720}});
+    await v.play();
+    go.remove(); last=performance.now(); requestAnimationFrame(frame);
+  }catch(e){go.disabled=false; go.textContent='Failed: '+e.message+' (tap to retry)';}
+};
+let held=null;
+const at=e=>{const r=cv.getBoundingClientRect(); return {x:(e.clientX-r.left)*W/r.width, y:(e.clientY-r.top)*H/r.height};};
+cv.onpointerdown=e=>{const p=at(e); held=DRUMS.find(d=>dist(p,d)<d.r); if(held) cv.setPointerCapture(e.pointerId);};
+cv.onpointermove=e=>{if(held) Object.assign(held,at(e));};
+cv.onpointerup=()=>held=null;
+addEventListener('keydown',e=>{
+  if(!audio) return;
+  const k=e.key.toLowerCase();
+  if('1234'.includes(k)) toggle(k-1,'pressed '+k);
+  if(k==='n'){nodAction=(nodAction+1)%4; log('pressed N','nod = '+ACTIONS[nodAction]);}
+  if(k==='h') help=!help;
+  if(k==='r') record();if(e.key==='c'){strings=[]; log('pressed C','clear strings');}});
+</script>
+</body>
+</html>
